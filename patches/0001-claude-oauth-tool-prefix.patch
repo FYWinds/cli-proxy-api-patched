@@ -1,0 +1,636 @@
+diff --git a/internal/runtime/executor/claude_executor_omp_tool_prefix.go b/internal/runtime/executor/claude_executor_omp_tool_prefix.go
+new file mode 100644
+index 0000000..c9a4609
+--- /dev/null
++++ b/internal/runtime/executor/claude_executor_omp_tool_prefix.go
+@@ -0,0 +1,310 @@
++package executor
++
++import (
++	"bytes"
++	"fmt"
++	"strings"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
++)
++
++// Client tool names on cloaked Claude OAuth requests, the way oh-my-pi sends
++// them: every custom tool gets a one-character wire prefix ("py" -> "_py") and
++// the response loses it again. This replaces the request-local MCP aliases
++// ("mcp__<server>__<word>_py"): a model that drops the alias prefix answers
++// "<word>_py", which no client declared, while a model that drops this prefix
++// answers "py", the declared name.
++//
++// Kept in its own file so the patch touches upstream code only where the four
++// prepare/restore wrappers in claude_executor_request.go pick an implementation.
++
++const ompToolPrefix = "_"
++
++// Anthropic rejects a tool name longer than this.
++const ompToolNameLimit = 64
++
++// Names oh-my-pi sends unprefixed (compared in lower case).
++var ompBuiltinToolNames = map[string]bool{
++	"web_search":     true,
++	"code_execution": true,
++	"text_editor":    true,
++	"computer":       true,
++}
++
++type ompToolEdit struct {
++	path   string
++	value  string
++	delete bool
++}
++
++// ompPrefixToolNames is ompPrefixToolNamesDoc for a raw request body.
++func ompPrefixToolNames(body []byte) ([]byte, map[string]string) {
++	if len(body) == 0 {
++		return body, nil
++	}
++	doc := ojson.NewDoc(body)
++	reverseMap, changed := ompPrefixToolNamesDoc(doc)
++	if !changed {
++		return body, reverseMap
++	}
++	return doc.Bytes(), reverseMap
++}
++
++// ompPrefixToolNamesDoc prefixes every custom tool name in the request:
++// tools[].name, tool_choice.name and the tool references in messages. Server
++// tools (typed) and their names stay as they are, and so do the built-in names.
++//
++// The returned map is keyed on the name sent upstream and holds the client's
++// name. A name left unprefixed because the prefix would not fit is recorded
++// under itself, so the response side does not strip a prefix that was never
++// added. The map is empty when the request names no custom tool.
++func ompPrefixToolNamesDoc(doc *ojson.Doc) (map[string]string, bool) {
++	if doc == nil || doc.Len() == 0 {
++		return nil, false
++	}
++	reverseMap := make(map[string]string)
++	tools := doc.Get("tools")
++	messages := doc.Get("messages")
++
++	// Names of the server tools in this request: a reference to one of them
++	// in the conversation must keep pointing at it.
++	protected := make(map[string]bool)
++	if tools.Exists() && tools.IsArray() {
++		tools.ForEach(func(_, tool ojson.Result) bool {
++			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
++				if name := tool.Get("name").String(); name != "" {
++					protected[strings.Clone(name)] = true
++				}
++			}
++			return true
++		})
++	}
++
++	rename := func(name string) (string, bool) {
++		if name == "" || protected[name] || ompBuiltinToolNames[strings.ToLower(name)] {
++			return name, false
++		}
++		name = strings.Clone(name)
++		if len(name)+len(ompToolPrefix) > ompToolNameLimit {
++			reverseMap[name] = name
++			return name, false
++		}
++		renamed := ompToolPrefix + name
++		reverseMap[renamed] = name
++		return renamed, true
++	}
++
++	var edits []ompToolEdit
++	set := func(path, name string) {
++		if renamed, ok := rename(name); ok {
++			edits = append(edits, ompToolEdit{path: path, value: renamed})
++		}
++	}
++
++	if tools.Exists() && tools.IsArray() {
++		tools.ForEach(func(index, tool ojson.Result) bool {
++			toolType := tool.Get("type").String()
++			if helps.IsClaudeServerToolType(toolType) {
++				return true
++			}
++			// Claude Code declares a custom tool without a type.
++			if strings.TrimSpace(toolType) != "" {
++				edits = append(edits, ompToolEdit{path: fmt.Sprintf("tools.%d.type", index.Int()), delete: true})
++			}
++			set(fmt.Sprintf("tools.%d.name", index.Int()), tool.Get("name").String())
++			return true
++		})
++	}
++
++	if doc.Get("tool_choice.type").String() == "tool" {
++		set("tool_choice.name", doc.Get("tool_choice.name").String())
++	}
++
++	if messages.Exists() && messages.IsArray() {
++		messages.ForEach(func(msgIndex, msg ojson.Result) bool {
++			content := msg.Get("content")
++			if !content.Exists() || !content.IsArray() {
++				return true
++			}
++			content.ForEach(func(contentIndex, part ojson.Result) bool {
++				base := fmt.Sprintf("messages.%d.content.%d", msgIndex.Int(), contentIndex.Int())
++				switch part.Get("type").String() {
++				case "tool_use":
++					set(base+".name", part.Get("name").String())
++				case "tool_reference":
++					set(base+".tool_name", part.Get("tool_name").String())
++				case "tool_result":
++					nested := part.Get("content")
++					if nested.Exists() && nested.IsArray() {
++						nested.ForEach(func(nestedIndex, nestedPart ojson.Result) bool {
++							if nestedPart.Get("type").String() == "tool_reference" {
++								set(fmt.Sprintf("%s.content.%d.tool_name", base, nestedIndex.Int()), nestedPart.Get("tool_name").String())
++							}
++							return true
++						})
++					}
++				case "tool_search_tool_result":
++					refs := part.Get("content.tool_references")
++					if refs.Exists() && refs.IsArray() {
++						refs.ForEach(func(refIndex, ref ojson.Result) bool {
++							if ref.Get("type").String() == "tool_reference" {
++								set(fmt.Sprintf("%s.content.tool_references.%d.tool_name", base, refIndex.Int()), ref.Get("tool_name").String())
++							}
++							return true
++						})
++					}
++				case "tool_addition", "tool_removal":
++					if namePath := claudeToolChangeNamePath(part); namePath != "" {
++						set(base+"."+namePath, part.Get(namePath).String())
++					}
++				}
++				return true
++			})
++			return true
++		})
++	}
++
++	// Applied after the walk: an edit moves the bytes the results above point into.
++	changed := false
++	for _, edit := range edits {
++		var err error
++		if edit.delete {
++			err = doc.Delete(edit.path)
++		} else {
++			err = doc.Set(edit.path, edit.value)
++		}
++		if err == nil {
++			changed = true
++		}
++	}
++	return reverseMap, changed
++}
++
++// ompRestoreToolName gives back the client's name for one the model wrote.
++// A name sent upstream maps through reverseMap, and a name the client declared
++// is left alone: that is the model writing it without the prefix. Any other
++// name is one the model made up and loses one prefix when it has one.
++func ompRestoreToolName(name string, reverseMap map[string]string) (string, bool) {
++	if original, ok := reverseMap[name]; ok {
++		return original, original != name
++	}
++	if len(name) <= len(ompToolPrefix) || !strings.HasPrefix(name, ompToolPrefix) {
++		return name, false
++	}
++	for _, original := range reverseMap {
++		if original == name {
++			return name, false
++		}
++	}
++	return name[len(ompToolPrefix):], true
++}
++
++// ompRestoreToolNamesFromResponse undoes ompPrefixToolNames on a non-stream
++// response. An empty reverseMap means the request was not prefixed.
++func ompRestoreToolNamesFromResponse(body []byte, reverseMap map[string]string) ([]byte, error) {
++	if len(reverseMap) == 0 {
++		return body, nil
++	}
++	content := ojson.GetBytesNoCopy(body, "content")
++	if !content.Exists() || !content.IsArray() {
++		return body, nil
++	}
++	var edits []ompToolEdit
++	restore := func(path, name string) {
++		if original, ok := ompRestoreToolName(name, reverseMap); ok {
++			edits = append(edits, ompToolEdit{path: path, value: strings.Clone(original)})
++		}
++	}
++	content.ForEach(func(index, part ojson.Result) bool {
++		base := fmt.Sprintf("content.%d", index.Int())
++		switch part.Get("type").String() {
++		case "tool_use":
++			restore(base+".name", part.Get("name").String())
++		case "tool_reference":
++			restore(base+".tool_name", part.Get("tool_name").String())
++		case "tool_result":
++			nested := part.Get("content")
++			if nested.Exists() && nested.IsArray() {
++				nested.ForEach(func(nestedIndex, nestedPart ojson.Result) bool {
++					if nestedPart.Get("type").String() == "tool_reference" {
++						restore(fmt.Sprintf("%s.content.%d.tool_name", base, nestedIndex.Int()), nestedPart.Get("tool_name").String())
++					}
++					return true
++				})
++			}
++		case "tool_search_tool_result":
++			refs := part.Get("content.tool_references")
++			if refs.Exists() && refs.IsArray() {
++				refs.ForEach(func(refIndex, ref ojson.Result) bool {
++					if ref.Get("type").String() == "tool_reference" {
++						restore(fmt.Sprintf("%s.content.tool_references.%d.tool_name", base, refIndex.Int()), ref.Get("tool_name").String())
++					}
++					return true
++				})
++			}
++		}
++		return true
++	})
++	if len(edits) == 0 {
++		return body, nil
++	}
++	doc := ojson.NewDoc(body)
++	for _, edit := range edits {
++		if err := doc.Set(edit.path, edit.value); err != nil {
++			return body, fmt.Errorf("restore Claude OAuth tool name: %w", err)
++		}
++	}
++	return doc.Bytes(), nil
++}
++
++// ompRestoreToolNamesFromStreamLine undoes ompPrefixToolNames on one SSE line.
++func ompRestoreToolNamesFromStreamLine(line []byte, reverseMap map[string]string) ([]byte, error) {
++	if len(reverseMap) == 0 {
++		return line, nil
++	}
++	payload := helps.JSONPayload(line)
++	if len(payload) == 0 || !ojson.ValidBytes(payload) {
++		return line, nil
++	}
++	block := ojson.GetBytesNoCopy(payload, "content_block")
++	if !block.Exists() {
++		return line, nil
++	}
++	var edits []ompToolEdit
++	restore := func(path, name string) {
++		if original, ok := ompRestoreToolName(name, reverseMap); ok {
++			edits = append(edits, ompToolEdit{path: path, value: strings.Clone(original)})
++		}
++	}
++	switch block.Get("type").String() {
++	case "tool_use":
++		restore("content_block.name", block.Get("name").String())
++	case "tool_reference":
++		restore("content_block.tool_name", block.Get("tool_name").String())
++	case "tool_search_tool_result":
++		refs := block.Get("content.tool_references")
++		if refs.Exists() && refs.IsArray() {
++			refs.ForEach(func(refIndex, ref ojson.Result) bool {
++				if ref.Get("type").String() == "tool_reference" {
++					restore(fmt.Sprintf("content_block.content.tool_references.%d.tool_name", refIndex.Int()), ref.Get("tool_name").String())
++				}
++				return true
++			})
++		}
++	}
++	if len(edits) == 0 {
++		return line, nil
++	}
++	doc := ojson.NewDoc(payload)
++	for _, edit := range edits {
++		if err := doc.Set(edit.path, edit.value); err != nil {
++			return line, fmt.Errorf("restore Claude OAuth tool name: %w", err)
++		}
++	}
++	updated := doc.Bytes()
++	if bytes.HasPrefix(bytes.TrimSpace(line), []byte("data:")) {
++		return append([]byte("data: "), updated...), nil
++	}
++	return updated, nil
++}
+diff --git a/internal/runtime/executor/claude_executor_omp_tool_prefix_e2e_test.go b/internal/runtime/executor/claude_executor_omp_tool_prefix_e2e_test.go
+new file mode 100644
+index 0000000..2b43ee6
+--- /dev/null
++++ b/internal/runtime/executor/claude_executor_omp_tool_prefix_e2e_test.go
+@@ -0,0 +1,85 @@
++package executor
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++// The whole streaming path of a cloaked Claude OAuth request: what the
++// upstream receives and what the client gets back. Catches a request path that
++// stops going through the patched wrappers.
++func TestOmpToolPrefixExecuteStreamEndToEnd(t *testing.T) {
++	var upstreamBody []byte
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		upstreamBody = bytes.Clone(body)
++		w.Header().Set("Content-Type", "text/event-stream")
++		// The model calls the tool once as declared and once without the prefix.
++		for index, name := range []string{ojson.GetBytes(body, "tools.0.name").String(), "fetch_url"} {
++			_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_%d\",\"name\":%q,\"input\":{}}}\n\n", index, index, name)
++		}
++		_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
++	}))
++	defer server.Close()
++
++	executor := NewClaudeExecutor(&config.Config{})
++	auth := &cliproxyauth.Auth{
++		ID: "oauth-omp-prefix-stream",
++		Attributes: map[string]string{
++			"api_key":  "sk-ant-oat-omp-prefix-stream",
++			"base_url": server.URL,
++		},
++		Metadata: map[string]any{
++			"account_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
++			claudeauth.ClaudeDeviceIDsMetadataKey: []string{
++				"0000000000000000000000000000000000000000000000000000000000000000",
++			},
++		},
++	}
++	payload := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"fetch"}],"tools":[{"name":"fetch_url","description":"fetch","input_schema":{"type":"object"}}],"stream":true}`)
++	result, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
++		Model:   "claude-opus-5",
++		Payload: payload,
++	}, cliproxyexecutor.Options{
++		SourceFormat: sdktranslator.FormatClaude,
++		Metadata: map[string]any{
++			cliproxyexecutor.ExecutionSessionMetadataKey: "omp-prefix-conversation",
++		},
++	})
++	if err != nil {
++		t.Fatalf("ExecuteStream() error = %v", err)
++	}
++	var downstream bytes.Buffer
++	for chunk := range result.Chunks {
++		if chunk.Err != nil {
++			t.Fatalf("stream chunk error = %v", chunk.Err)
++		}
++		downstream.Write(chunk.Payload)
++	}
++
++	if got := ojson.GetBytes(upstreamBody, "tools.0.name").String(); got != "_fetch_url" {
++		t.Errorf("upstream tool name = %q, want _fetch_url", got)
++	}
++	if strings.Contains(string(upstreamBody), "mcp__") {
++		t.Errorf("upstream request carries an MCP alias: %s", upstreamBody)
++	}
++	if got := strings.Count(downstream.String(), `"name":"fetch_url"`); got != 2 {
++		t.Errorf("client saw %d calls of fetch_url, want 2: %s", got, downstream.String())
++	}
++	if strings.Contains(downstream.String(), "_fetch_url") {
++		t.Errorf("client saw the wire name: %s", downstream.String())
++	}
++}
+diff --git a/internal/runtime/executor/claude_executor_omp_tool_prefix_test.go b/internal/runtime/executor/claude_executor_omp_tool_prefix_test.go
+new file mode 100644
+index 0000000..643edc4
+--- /dev/null
++++ b/internal/runtime/executor/claude_executor_omp_tool_prefix_test.go
+@@ -0,0 +1,189 @@
++package executor
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++// These go through the wrappers the executor calls, so they also prove the
++// patch is wired in: with upstream's MCP aliases "py" would leave as
++// "mcp__<server>__<word>_py".
++
++const ompTestRequest = `{
++  "tools": [
++    {"name": "py", "input_schema": {"type": "object"}},
++    {"name": "sh", "type": "custom", "input_schema": {"type": "object"}},
++    {"name": "web_search", "input_schema": {"type": "object"}},
++    {"type": "web_fetch_20250910", "name": "web_fetch"}
++  ],
++  "tool_choice": {"type": "tool", "name": "py"},
++  "messages": [
++    {"role": "user", "content": "hi"},
++    {"role": "assistant", "content": [
++      {"type": "tool_use", "id": "t1", "name": "py", "input": {}},
++      {"type": "tool_use", "id": "t2", "name": "web_fetch", "input": {}},
++      {"type": "tool_use", "id": "t3", "name": "gone", "input": {}}
++    ]},
++    {"role": "user", "content": [
++      {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "tool_reference", "tool_name": "sh"}]},
++      {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "late", "input_schema": {"type": "object"}}}}
++    ]}
++  ]
++}`
++
++func ompPrepared(t *testing.T, body string) ([]byte, map[string]string) {
++	t.Helper()
++	out, reverseMap := prepareClaudeOAuthToolNamesForUpstream([]byte(body), claudeMCPAliasOptions{secret: "caller"})
++	if !ojson.ValidBytes(out) {
++		t.Fatalf("request is no longer valid JSON: %s", out)
++	}
++	return out, reverseMap
++}
++
++func TestOmpToolPrefixRequest(t *testing.T) {
++	out, reverseMap := ompPrepared(t, ompTestRequest)
++	for path, want := range map[string]string{
++		"tools.0.name":                              "_py",
++		"tools.1.name":                              "_sh",
++		"tools.2.name":                              "web_search", // built-in name, as oh-my-pi sends it
++		"tools.3.name":                              "web_fetch",  // server tool
++		"tools.3.type":                              "web_fetch_20250910",
++		"tool_choice.name":                          "_py",
++		"messages.1.content.0.name":                 "_py",
++		"messages.1.content.1.name":                 "web_fetch", // call of the server tool
++		"messages.1.content.2.name":                 "_gone",     // tool from an earlier turn, no longer declared
++		"messages.2.content.0.content.0.tool_name":  "_sh",
++		"messages.2.content.1.tool.definition.name": "_late",
++		"messages.0.content":                        "hi",
++		"tools.0.input_schema.type":                 "object",
++		"messages.2.content.0.tool_use_id":          "t1",
++		"messages.2.content.1.tool.definition.input_schema.type": "object",
++	} {
++		if got := ojson.GetBytes(out, path).String(); got != want {
++			t.Errorf("%s = %q, want %q", path, got, want)
++		}
++	}
++	if ojson.GetBytes(out, "tools.1.type").Exists() {
++		t.Errorf("a custom tool kept its type: %s", ojson.GetBytes(out, "tools.1").Raw)
++	}
++	if strings.Contains(string(out), "mcp__") {
++		t.Errorf("request still carries an MCP alias: %s", out)
++	}
++	if got := reverseMap["_py"]; got != "py" {
++		t.Errorf("reverseMap[_py] = %q, want py", got)
++	}
++}
++
++func TestOmpToolPrefixCountTokensDoc(t *testing.T) {
++	doc := ojson.NewDoc([]byte(ompTestRequest))
++	if _, changed := prepareClaudeOAuthToolNamesForUpstreamDoc(doc, claudeMCPAliasOptions{secret: "caller"}); !changed {
++		t.Fatal("document reported unchanged")
++	}
++	if got := doc.Get("tools.0.name").String(); got != "_py" {
++		t.Errorf("tools.0.name = %q, want _py", got)
++	}
++}
++
++func TestOmpToolPrefixResponse(t *testing.T) {
++	_, reverseMap := ompPrepared(t, ompTestRequest)
++	response := `{"content":[
++	  {"type":"text","text":"_py is a tool"},
++	  {"type":"tool_use","id":"a","name":"_py","input":{"code":"_x"}},
++	  {"type":"tool_use","id":"b","name":"py","input":{}},
++	  {"type":"tool_use","id":"c","name":"_noop","input":{}},
++	  {"type":"tool_use","id":"d","name":"web_search","input":{}},
++	  {"type":"tool_use","id":"e","name":"canyon_py","input":{}},
++	  {"type":"tool_search_tool_result","content":{"tool_references":[{"type":"tool_reference","tool_name":"_sh"}]}}
++	]}`
++	out, err := restoreClaudeOAuthToolNamesFromResponse([]byte(response), reverseMap)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for path, want := range map[string]string{
++		"content.0.text":       "_py is a tool", // prose is not a tool name
++		"content.1.name":       "py",
++		"content.1.input.code": "_x",
++		"content.2.name":       "py",         // the model dropped the prefix: still the declared tool
++		"content.3.name":       "noop",       // made up: the client sees what the model meant
++		"content.4.name":       "web_search", // never prefixed
++		"content.5.name":       "canyon_py",
++		"content.6.content.tool_references.0.tool_name": "sh",
++	} {
++		if got := ojson.GetBytes(out, path).String(); got != want {
++			t.Errorf("%s = %q, want %q", path, got, want)
++		}
++	}
++}
++
++func TestOmpToolPrefixStreamLine(t *testing.T) {
++	_, reverseMap := ompPrepared(t, ompTestRequest)
++	for line, want := range map[string]string{
++		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"_py","input":{}}}`:    `data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"py","input":{}}}`,
++		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"py","input":{}}}`:     `data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"py","input":{}}}`,
++		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"name\":\"_py\"}"}}`: `data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"name\":\"_py\"}"}}`,
++		`event: content_block_start`: `event: content_block_start`,
++		`data: [DONE]`:               `data: [DONE]`,
++	} {
++		out, err := restoreClaudeOAuthToolNamesFromStreamLine([]byte(line), reverseMap)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if string(out) != want {
++			t.Errorf("line %s\n got %s\nwant %s", line, out, want)
++		}
++	}
++}
++
++// A request that was not prefixed (API key, cloak off) hands over no map, and
++// its tool names may start with the prefix on their own.
++func TestOmpToolPrefixLeavesUnprefixedRequestsAlone(t *testing.T) {
++	response := `{"content":[{"type":"tool_use","id":"a","name":"_private","input":{}}]}`
++	out, err := restoreClaudeOAuthToolNamesFromResponse([]byte(response), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(out) != response {
++		t.Errorf("response changed: %s", out)
++	}
++	line := `data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"_private"}}`
++	if got, _ := restoreClaudeOAuthToolNamesFromStreamLine([]byte(line), nil); string(got) != line {
++		t.Errorf("line changed: %s", got)
++	}
++}
++
++func TestOmpToolPrefixKeepsNamesThatStartWithThePrefix(t *testing.T) {
++	out, reverseMap := ompPrepared(t, `{"tools":[{"name":"_private","input_schema":{}}]}`)
++	if got := ojson.GetBytes(out, "tools.0.name").String(); got != "__private" {
++		t.Fatalf("tools.0.name = %q, want __private", got)
++	}
++	for sent, want := range map[string]string{"__private": "_private", "_private": "_private"} {
++		response := `{"content":[{"type":"tool_use","id":"a","name":"` + sent + `","input":{}}]}`
++		restored, err := restoreClaudeOAuthToolNamesFromResponse([]byte(response), reverseMap)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := ojson.GetBytes(restored, "content.0.name").String(); got != want {
++			t.Errorf("%s restored to %q, want %q", sent, got, want)
++		}
++	}
++}
++
++// Anthropic rejects a name of more than 64 characters, so one that is already
++// that long goes out as it is and must come back as it is.
++func TestOmpToolPrefixLeavesANameWithNoRoomForThePrefix(t *testing.T) {
++	long := "_" + strings.Repeat("a", 63)
++	out, reverseMap := ompPrepared(t, `{"tools":[{"name":"`+long+`","input_schema":{}},{"name":"py","input_schema":{}}]}`)
++	if got := ojson.GetBytes(out, "tools.0.name").String(); got != long {
++		t.Fatalf("tools.0.name = %q, want it unchanged", got)
++	}
++	response := `{"content":[{"type":"tool_use","id":"a","name":"` + long + `","input":{}}]}`
++	restored, err := restoreClaudeOAuthToolNamesFromResponse([]byte(response), reverseMap)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := ojson.GetBytes(restored, "content.0.name").String(); got != long {
++		t.Errorf("restored to %q, want it unchanged", got)
++	}
++}
+diff --git a/internal/runtime/executor/claude_executor_request.go b/internal/runtime/executor/claude_executor_request.go
+index 1ef70fe..bd55cbc 100644
+--- a/internal/runtime/executor/claude_executor_request.go
++++ b/internal/runtime/executor/claude_executor_request.go
+@@ -2293,22 +2293,23 @@ func callerScopeFromMetadataSets(metadataSets ...map[string]any) string {
+ 	return ""
+ }
+ 
+-// prepareClaudeOAuthToolNamesForUpstream applies one request-local MCP symbol
+-// table across every Claude OAuth request path.
++// prepareClaudeOAuthToolNamesForUpstream renames the client's tools across
++// every Claude OAuth request path. Patched: the oh-my-pi wire prefix
++// (claude_executor_omp_tool_prefix.go) instead of request-local MCP aliases.
+ func prepareClaudeOAuthToolNamesForUpstream(body []byte, mcpAliases claudeMCPAliasOptions) ([]byte, map[string]string) {
+-	return remapOAuthToolNamesWithOptions(body, mcpAliases)
++	return ompPrefixToolNames(body)
+ }
+ 
+ func prepareClaudeOAuthToolNamesForUpstreamDoc(doc *ojson.Doc, mcpAliases claudeMCPAliasOptions) (map[string]string, bool) {
+-	return remapOAuthToolNamesWithOptionsDoc(doc, mcpAliases)
++	return ompPrefixToolNamesDoc(doc)
+ }
+ 
+ func restoreClaudeOAuthToolNamesFromResponse(body []byte, reverseMap map[string]string) ([]byte, error) {
+-	return reverseRemapOAuthToolNames(body, reverseMap)
++	return ompRestoreToolNamesFromResponse(body, reverseMap)
+ }
+ 
+ func restoreClaudeOAuthToolNamesFromStreamLine(line []byte, reverseMap map[string]string) ([]byte, error) {
+-	return reverseRemapOAuthToolNamesFromStreamLine(line, reverseMap)
++	return ompRestoreToolNamesFromStreamLine(line, reverseMap)
+ }
+ 
+ // remapOAuthToolNames represents every declared third-party client tool as a
