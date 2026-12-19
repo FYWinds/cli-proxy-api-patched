@@ -125,37 +125,21 @@ jobs:
         working-directory: upstream
         run: go test ./internal/runtime/executor -run 'TestOmpToolPrefix' -count=1 -v
 
-      - uses: docker/setup-buildx-action@v3
-        if: steps.pick.outputs.build == 'true'
-
-      - name: Build metadata
-        if: steps.pick.outputs.build == 'true'
-        id: meta
-        working-directory: upstream
-        run: |
-          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
+      # Plain docker build, no layer cache: every release changes the source layer, so only about
+      # 25 s of base layers could be reused, and exporting them to the cache took two minutes.
       - name: Build and push
         if: steps.pick.outputs.build == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: upstream
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          build-args: |
-            VERSION=${{ steps.pick.outputs.tag }}
-            COMMIT=${{ steps.meta.outputs.commit }}
-            BUILD_DATE=${{ steps.meta.outputs.date }}
-          tags: ${{ env.IMAGE }}:${{ steps.pick.outputs.tag }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=CLIProxyAPI ${{ steps.pick.outputs.tag }} with patches from ${{ github.repository }}@${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.pick.outputs.tag }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Summary
-        if: steps.pick.outputs.build == 'true'
-        run: echo "pushed $IMAGE:${{ steps.pick.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+        working-directory: upstream
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          docker build \
+            --build-arg "VERSION=$TAG" \
+            --build-arg "COMMIT=$(git rev-parse --short HEAD)" \
+            --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.description=CLIProxyAPI $TAG with patches from $GITHUB_REPOSITORY@$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --tag "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
+          echo "pushed $IMAGE:$TAG" >> "$GITHUB_STEP_SUMMARY"
